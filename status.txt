@@ -1,0 +1,21 @@
+USER dvm
+RUN 53061939937
+PASS derived-from-seed
+01-01 00:25 CST
+---- LOG ----
+Force user logoff how long after time expires?:       Never
+Minimum password age (days):                          0
+Maximum password age (days):                          42
+Minimum password length:                              0
+Length of password history maintained:                None
+Lockout threshold:                                    10
+Lockout duration (minutes):                           10
+Lockout observation window (minutes):                 10
+Computer role:                                        SERVER
+The command completed successfully.
+add rc=0 : The command completed successfully.
+The command completed successfully.
+The command completed successfully.
+Name Enabled
+---- -------
+dvm     True
