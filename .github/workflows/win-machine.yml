@@ -1,0 +1,125 @@
+name: win-machine
+on:
+  push:
+    paths: ['.github/workflows/win-machine.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  m:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $log = New-Object System.Collections.ArrayList
+          function L($s) { [void]$log.Add($s); Write-Host $s; if (Test-Path status.txt) { (($log -join "`n")) | Add-Content status.txt } }
+          function Push1 { git config user.name m; git config user.email m@x; git add status.txt; git commit -qm s 2>&1 | Out-Null; git push -q 2>&1 | Out-Null }
+
+          "booting $(Get-Date -Format 'HH:mm:ss')" | Set-Content status.txt
+          L ((net accounts | Out-String).Trim())
+
+          $u = 'dvm'
+          $seed = "${{ vars.PWD_SEED }}"
+          $raw = $seed + "${{ github.run_id }}"
+          $sha = [Security.Cryptography.SHA256]::Create()
+          $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($raw)))).Replace('-','')
+          $p = 'Fj#' + $hex.Substring(0,9) + 'x'
+          $o = (net user $u $p /add 2>&1 | Out-String).Trim().Replace($p,'***')
+          L "add rc=$LASTEXITCODE : $o"
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $p = 'Rt#' + $hex.Substring(9,9) + 'y'
+            $o = (net user $u $p /add 2>&1 | Out-String).Trim().Replace($p,'***')
+            $rc = $LASTEXITCODE
+            L "retry rc=$rc : $o"
+          }
+          if ($rc -ne 0) {
+            try {
+              $sec = ConvertTo-SecureString $p -AsPlainText -Force
+              New-LocalUser -Name $u -Password $sec -PasswordNeverExpires -ErrorAction Stop | Out-Null
+              L "New-LocalUser ok"
+            } catch { L "New-LocalUser FAIL $($_.Exception.Message)" }
+          }
+          L ((net localgroup administrators $u /add 2>&1 | Out-String).Trim())
+          L ((net localgroup 'Remote Desktop Users' $u /add 2>&1 | Out-String).Trim())
+          L ((Get-LocalUser $u | Select-Object Name,Enabled | Out-String).Trim())
+          "USER $u`nRUN ${{ github.run_id }}`nPASS derived-from-seed`n$(Get-Date -Format 'MM-dd HH:mm') CST`n---- LOG ----`n$($log -join "`n")" | Set-Content status.txt
+          Push1
+          L "pushed phase1"
+
+          $k = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty $k fDenyTSConnections 0
+          Set-ItemProperty "$k\WinStations\RDP-Tcp" UserAuthentication 0
+          Set-ItemProperty "$k\WinStations\RDP-Tcp" SecurityLayer 0
+          Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' LocalAccountTokenFilterPolicy 1
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          Restart-Service TermService -Force 2>&1 | Out-Null
+          L "rdp ok"
+          Get-NetFirewallRule -DisplayGroup 'Windows Remote Management' -ErrorAction SilentlyContinue | Enable-NetFirewallRule -ErrorAction SilentlyContinue
+          L "winrm fw ok"
+
+          $got = $false
+          foreach ($su in @('https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi','https://pkgs.tailscale.com/stable/tailscale-setup-1.92.1-amd64.msi')) {
+            try {
+              iwr $su -OutFile C:\ts.msi -UseBasicParsing -TimeoutSec 300
+              L "msi dl ok $((Get-Item C:\ts.msi).Length)"
+              $got = $true
+              break
+            } catch { L "dl FAIL $su $($_.Exception.Message)" }
+          }
+          if ($got -and (Test-Path C:\ts.msi)) {
+            $pr = Start-Process msiexec.exe -ArgumentList '/i','C:\ts.msi','/quiet','/norestart' -Wait -PassThru
+            L "msi exit $($pr.ExitCode)"
+          } else {
+            choco install tailscale -y --no-progress 2>&1 | Select-Object -Last 2 | ForEach-Object { L "choco: $_" }
+          }
+
+          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+          try { Set-Service Tailscale -StartupType Automatic; Start-Service Tailscale } catch { L "svc: $($_.Exception.Message)" }
+          Start-Sleep 10
+          $login = ''
+          if (Test-Path $ts) {
+            $o2 = (& $ts up --authkey="${{ vars.TS_AUTHKEY }}" --hostname win-dvm --advertise-exit-node --accept-routes --unattended --reset 2>&1 | Out-String).Trim()
+            L "up(key): $o2"
+            Start-Sleep 8
+            if (((& $ts status --json 2>&1 | Out-String)) -notmatch '"BackendState":"Running"') {
+              Start-Process -FilePath $ts -ArgumentList 'up','--hostname','win-dvm','--advertise-exit-node','--accept-routes','--unattended' -RedirectStandardError C:\login.err -RedirectStandardOutput C:\login.out -WindowStyle Hidden
+              Start-Sleep 25
+              $lo = ((Get-Content C:\login.out -Raw -ea 0) + '' + (Get-Content C:\login.err -Raw -ea 0))
+              L "up(login): $($lo.Trim())"
+              $m = [regex]::Match($lo, 'https://login\.tailscale\.com/\S+')
+              if ($m.Success) { $login = $m.Value }
+            }
+          }
+
+          $ip = ''
+          if (Test-Path $ts) { $ip = ((& $ts ip -4 2>&1) -join ',').Trim(); if ($ip -match 'no current') { $ip = '' } }
+          $ok = if ($ip) { 'Running' } else { 'Pending' }
+          "TS $ok`nIP $ip`nUSER $u`nRUN ${{ github.run_id }}`nRDP mstsc /v:$ip`nLOGINURL $login`nEXITNODE advertised`n$(Get-Date -Format 'MM-dd HH:mm') CST`n---- LOG ----`n$($log -join "`n")" | Set-Content status.txt
+          Push1
+          L "pushed phase2"
+          Get-Content status.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+      - shell: pwsh
+        run: |
+          $ts = 'C:\Program Files\Tailscale\tailscale.exe'
+          for ($i=0; $i -lt 44; $i++) {
+            Start-Sleep 450
+            $ip = ((& $ts ip -4 2>&1) -join ',').Trim()
+            if ($ip -and $ip -notmatch 'no current') {
+              $c = Get-Content status.txt -Raw
+              if ($c -notmatch [regex]::Escape($ip)) {
+                $c = $c -replace 'TS Pending','TS Running' -replace '(?m)^IP .*',"IP $ip" -replace '(?m)^RDP .*',"RDP mstsc /v:$ip"
+                $c | Set-Content status.txt
+                git config user.name m
+                git config user.email m@x
+                git add status.txt
+                git commit -qm s 2>&1 | Out-Null
+                git push -q 2>&1 | Out-Null
+              }
+              break
+            }
+          }
+          Start-Sleep 19800
